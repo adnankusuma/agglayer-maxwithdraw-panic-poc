@@ -1,116 +1,69 @@
-# PoC — VaultBridgeToken maxWithdraw-family views panic at zero yield-vault liquidity
+# PG-1 — VaultBridgeToken maxWithdraw/maxRedeem panic at zero vault liquidity
 
-Cantina Agglayer bounty (Smart Contracts). Parameter-governance audit pass,
-7 Dec 2026. Primary finding: Low. A second, conditional candidate
-(deposit-triggered reserve strip) is included with its caveats.
+Proof of concept for the Agglayer Vault Bridge finding: `VaultBridgeToken`'s
+ERC-4626 views `maxWithdraw`, `maxRedeem`, `previewWithdraw`, and
+`previewRedeem` revert with Solidity `Panic(0x12)` (division by zero) when the
+yield vault reports `maxWithdraw == 0` while `previewWithdraw(0)` succeeds.
+ERC-4626 requires the max views to return 0 in that state, never revert.
 
-## Primary bug: division by zero in `_simulateWithdraw`
+Root cause: `_simulateWithdraw` (`src/VaultBridgeToken.sol:591`) caps the
+simulated vault withdrawal at the vault's `maxWithdraw`, then divides by that
+capped amount in the solvency `Math.mulDiv` (line 621) without a zero check.
+When the capped amount is 0 and the reserve does not cover the queried
+amount, the division panics. Reserve-funded withdrawals themselves still
+execute; only the views break, which breaks integrators, routers, and UIs
+that quote exits through the standard ERC-4626 surface.
 
-`VaultBridgeToken._simulateWithdraw` (deployed source,
-`src/VaultBridgeToken.sol` lines 591-640) computes the solvency check as
+## Source provenance
 
-```solidity
-Math.mulDiv(
-    convertToAssets(totalSupply() + yield()) - reservedAssets(),
-    burnedYieldVaultShares,
-    maxWithdraw_
-)
-```
+`src/` contains the verified deployed sources of the four production
+contracts (GenericVaultBridgeToken implementation
+`0xcc865b0324121b43728176024f58bdbb3afd6f29`, VaultBridgeTokenPart2,
+VaultBridgeTokenInitializer, MigrationManager) as published by the block
+explorer's verified-source bundles, plus their OpenZeppelin 5.1.0
+dependencies under `dependencies/`. Compiling this tree (solc 0.8.29, via-IR,
+optimizer 833 runs, cancun) reproduces the deployed implementation bytecode
+exactly (metadata trailer aside).
 
-where `maxWithdraw_` is the yield vault's `maxWithdraw(address(this))`
-capped at the remaining simulated amount. When the yield vault reports
-`maxWithdraw == 0` — a legitimate ERC-4626 state for an illiquid vault
-(e.g. a lending market at 100% utilization) or an empty replacement
-vault — and `previewWithdraw(0)` returns 0 (standard ERC-4626
-behaviour), the `mulDiv` divides by zero and panics (0x12).
+`src/fixed/` contains fix variants used only by the separation controls:
+`VaultBridgeTokenPg1Fix` (zero-liquidity early return in
+`_simulateWithdraw`), `VaultBridgeTokenP31Fix` (failure-isolated
+rebalance-up solvency check), `VaultBridgeTokenYs1Fix` (recoverable-NAV
+`stakedAssets` plus pro-rata loss assessment on exit), and
+`VaultBridgeTokenPart2_821Fix` (saturating migration discrepancy), each with
+its Part2 copy and generic wrapper.
 
-The panic propagates to `maxWithdraw`, `maxRedeem`, `previewWithdraw`
-and `previewRedeem` whenever the internal reserve does not cover the
-caller's full balance. ERC-4626 requires `maxWithdraw` and `maxRedeem`
-to never revert; here they panic instead of returning the
-reserve-funded amount. The reserve-funded `withdraw` itself still
-executes, so the withdrawable amount exists but is undiscoverable
-through the standard views, and any on-chain integrator that calls
-`maxWithdraw`/`maxRedeem` to size an exit reverts with it.
+## Cells
 
-Missing guard: return the reserve amount (or handle the zero-liquidity
-case) before the solvency `mulDiv` when `maxWithdraw_ == 0`, mirroring
-the existing preview-failure branch that returns `$.reservedAssets`.
+Finding proof (`test/Pg1.t.sol`):
 
-## Proof (`test_T13_maxWithdrawPanic_zeroVaultLiquidity`)
+- `test_T13_maxWithdrawPanic_zeroVaultLiquidity` — original cell: admin swaps
+  the yield vault to one reporting zero liquidity (supply 12,000,000, reserve
+  6,000,000). All four views panic; a reserve-covered holder still reads
+  2,000,000; a 6,000,000 reserve withdrawal succeeds.
+- `test_T13b_maxWithdrawPanic_liquidityCappedVault` — no vault swap. A
+  MetaMorpho-shaped liquidity-capped vault (`LiquidityCappedVault` in
+  `test/Mocks.sol`) is driven to zero liquidity through borrows at full
+  utilization, face value intact. Variant (a), the live reserve-0
+  configuration: all four views panic instead of returning 0; restoring
+  liquidity makes the same views answer 10,000,000 again. Variant (b),
+  reserve 6,000,000 of 12,000,000 supply: all four views panic instead of
+  returning the reserve amount; the reserve withdrawal succeeds.
+- `test_Control_healthyVaultViewsAnswer` — with vault liquidity available,
+  all views answer and a full withdrawal executes.
 
-50% minimum reserve, 1% slippage, supply 10,000,000 / reserve
-5,000,000, then the token is pointed at an illiquid vault (shares
-outstanding, `maxWithdraw == 0`, `previewWithdraw(0) == 0`) and a fresh
-2,000,000 deposit brings the reserve to 6,000,000 (supply 12,000,000):
-
-- Control with a healthy vault: `maxWithdraw(alice) == 10,000,000`.
-- Illiquid vault: `maxWithdraw`, `maxRedeem`, `previewWithdraw` and
-  `previewRedeem` all panic (division by zero).
-- `withdraw(6,000,000)` from the reserve still succeeds — the amount
-  the views should have reported.
-
-Live state at verification (7 Dec 2026, block 26,577,903): all five
-vbTokens have `minimumReservePercentage = 0`, slippage 1%, reserve
-approximately 0 (vbETH holds 1 ETH against 2,723.957 ETH supply), and
-every yield vault currently reports `maxWithdraw` equal to the staked
-balance (liquidity sufficient today). The panic activates when a yield
-vault's available liquidity reaches zero, which for the four
-MetaMorpho vaults happens at full market utilization; with reserve
-approximately 0, every holder's `maxWithdraw`/`maxRedeem` would panic
-instead of returning 0. No funds are lost by the panic itself;
-composability and exit discovery break during exactly the illiquidity
-event. Severity: Low (may grade Informational if triage weights the
-view-only impact).
-
-## Secondary candidate: deposit-triggered reserve strip (conditional)
-
-`_deposit` runs a best-effort rebalance-down when the post-deposit
-reserve percentage exceeds both `3 * minimumReservePercentage` and
-10%. The rebalance-down deposits the excess reserve into the yield
-vault with no impairment guard: the deposit solvency check passes at
-the impaired share price, so reserve that would have funded par exits
-is converted into impaired vault shares. `test_T12_depositTriggeredStrip`
-quantifies it at the live configuration (`minimumReservePercentage =
-0`): reserve 2,000,000 (20% of 10,000,000 supply, accumulated while the
-vault deposit cap binds), vault impaired 5% (deficit 400,000), cap
-capacity restored, a 1,000 dust deposit strips the full 2,000,000
-reserve into the impaired vault; `maxWithdraw` falls from 2,000,000 to
-0 and exits freeze until governance raises slippage (after the raise,
-the first exiter recovers 9,601,000 of 10,000,000; the dust depositor's
-1,000 shares are left against 0 backing). `test_T12b_stripControl`
-bounds the strip by freed cap capacity (400,000) when no cap raise
-occurs. Live reachability: vbETH's MetaMorpho vault currently reports
-`maxDeposit(vbETH) == 0`, so vbETH deposits accumulate in the reserve;
-the reserve percentage crosses 10% after roughly 303 ETH of net
-deposits. Caveat: rebalancing toward the configured minimum reserve
-is intended behaviour, and this mechanism is adjacent to the
-previously reported auto-rebalance brick (P3-1); it is presented as a
-conditional Low candidate, not a certainty.
+Separation controls (`test/FixIndependence.t.sol`): each sibling fix is
+applied and the other defects are shown to persist, in both directions —
+FI-1/FI-2 vs the auto-rebalance brick (P3-1), FI-3/FI-4 vs the unrealized
+bad-debt window (YS-1), FI-5a/FI-5b vs the `completeMigration` underflow
+(filed as Cantina #821).
 
 ## Run
 
+```bash
+forge test --match-test 'test_T13_maxWithdrawPanic_zeroVaultLiquidity|test_T13b_maxWithdrawPanic_liquidityCappedVault' -vv
+forge test -vv   # full suite: finding cells + controls + separation cells
 ```
-forge test --match-contract ParamGovTest -vv
-```
 
-15 tests cover the full parameter-governance pass: rebalancer churn
-bounds, early-exit races, pause asymmetry, transient-yield
-crystallization, deposit-at-par into deficit (both configurations),
-`setYieldVault` stranding and recovery cost, slippage extremes
-(including the 50% tail-freeze bound), view overstatement under the
-P3-1 brick, bank-run split, setter bounds census, evil-vault capture
-mechanics, the reserve strip, and the maxWithdraw panic. Test
-amounts are in 6-decimal mock units (10,000,000 = 10 units).
-
-## Honest caveats
-
-Harness deploys the production contracts (Part1+Part2+Initializer
-singletons, TransparentUpgradeableProxies, MigrationManager) against
-mock ERC-4626 vaults; the illiquid-vault mock models standard
-ERC-4626 zero-liquidity behaviour (`maxWithdraw == 0`,
-`previewWithdraw(0) == 0`). Deployed `_simulateWithdraw` source was
-verified byte-identical to the harness source. No live vault is
-illiquid today; both findings are conditional on vault-liquidity /
-impairment states. No funds move in either proof beyond the stated
-amounts.
+No external dependencies: the test base ships its own minimal cheatcode
+interface and assertions, so a bare Foundry install is enough.
